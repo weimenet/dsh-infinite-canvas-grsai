@@ -2,6 +2,8 @@
 
 **A node-based short-drama studio inside DeepSeek Harness.** Start from a one-line idea, walk out with a storyboarded, voiced, subtitled video cut — right on an infinite canvas.
 
+> **Personal fork — not official.** This is a self-maintained copy of [NINKCH/dsh-infinite_canvas](https://github.com/NINKCH/dsh-infinite_canvas) that adapts the [Grsai](https://grsai.dakka.com.cn) relay API through a custom image/video provider adapter, plus a few local client patches (longer wait, remote-task retrieval, capability-aware checks). It is unrelated to the original author. Changes and setup: [docs/grsai-fork.md](./docs/grsai-fork.md) (Chinese).
+
 English | [简体中文](./README.zh-CN.md) · **User guide: [English](./docs/guide.en.md)** · [操作手册（中文）](./docs/guide.zh-CN.md)
 
 <!-- Badges: add CI / npm / license badges here after publishing -->

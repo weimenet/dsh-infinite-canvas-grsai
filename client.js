@@ -1,3 +1,7 @@
+// Modified for personal use by weimenet (2026-12-23):
+// Grsai API adaptation, 28-min custom-provider timeout, remote-task retrieval,
+// capability-aware preflight and resolution narrowing.
+// Based on NINKCH/dsh-infinite_canvas v0.21.6 (Apache-2.0). Not an official release.
 window.__ModuleLoader__.load({
   id: '@ninkch/dsh-infinite-canvas',
   factory(require) {
@@ -1484,6 +1488,11 @@ function revealCanvasInRight() {
       'redo': '重做 (Ctrl+Y)',
       'copyNode': '复制节点',
       'runNode': '运行此节点',
+      'retrieveTask': '取回远端结果',
+      'retrieveTaskMissing': '节点上没有任务 id，无法取回',
+      'retrieveTaskNoConfig': '当前节点不是自定义供应商，无法回查远端任务',
+      'retrieveTaskDone': '已取回远端结果',
+      'retrieveTaskFailed': '取回失败',
       'zoomReset': '点击重置为 100%',
       'regen': '重新生成',
       'addMenuHint': '双击空白处或右键也可添加节点',
@@ -1710,7 +1719,7 @@ function revealCanvasInRight() {
       'bitrateAuto': '自动（浏览器默认）',
       'runRequestFailed': '对话触发的生成未能执行',
       'stoppedNote': '已手动停止',
-      'stoppedTaskKept': '视频任务 id 已保留，可凭 id 回查结果',
+      'stoppedTaskKept': '任务 id 已保留，可凭 id 回查结果',
       'stoppedToast': '已手动停止生成',
       'apiTimeout': '请求超时（毫秒）',
       'uploadFailed': '导入失败',
@@ -2859,6 +2868,11 @@ function revealCanvasInRight() {
       'redo': 'Redo (Ctrl+Y)',
       'copyNode': 'Duplicate node',
       'runNode': 'Run this node',
+      'retrieveTask': 'Retrieve remote result',
+      'retrieveTaskMissing': 'No task id on this node to retrieve',
+      'retrieveTaskNoConfig': 'This node is not using a custom provider; cannot retrieve the remote task',
+      'retrieveTaskDone': 'Remote result retrieved',
+      'retrieveTaskFailed': 'Retrieve failed',
       'zoomReset': 'Click to reset to 100%',
       'regen': 'Regenerate',
       'addMenuHint': 'Double-click empty space or right-click to add nodes',
@@ -3085,7 +3099,7 @@ function revealCanvasInRight() {
       'bitrateAuto': 'Auto (browser default)',
       'runRequestFailed': 'Chat-triggered generation failed',
       'stoppedNote': 'Manually stopped',
-      'stoppedTaskKept': 'video task id kept for lookup',
+      'stoppedTaskKept': 'task id kept for lookup',
       'stoppedToast': 'Generation stopped',
       'apiTimeout': 'Request timeout (ms)',
       'uploadFailed': 'Import failed',
@@ -7543,7 +7557,8 @@ function queueThumb(assetId) {
     async function customProviderRun(kind, mcfg, request, opts) {
       const settings = loadSettings();
       const providerConfig = (settings.customProviderConfigs || {})[mcfg.adapterId] || {};
-      const timeoutMs = Number(opts && opts.timeoutMs) || (kind === 'video' ? 10 * 60 * 1000 : 3 * 60 * 1000);
+      // 图片与视频统一 28 分钟：异步中转站的图片任务也会排队，旧值 3 分钟会在远端仍运行时中断等待（钱照计）
+      const timeoutMs = Number(opts && opts.timeoutMs) || 28 * 60 * 1000;
       const r = await hostRpc('providerGenerate', {
         id: mcfg.adapterId, kind, request: request || {}, config: providerConfig, timeoutMs,
       });
@@ -13795,9 +13810,21 @@ function queueThumb(assetId) {
         return true;
       } catch (err) {
         const stopped = !!(ctl.signal && ctl.signal.aborted);
+        const errMsg = String((err && err.message) || err);
+        // 远端异步任务超时/中断时，错误信息里通常带查询链接（如 Grsai 的 /v1/api/result?id=…）。
+        // 把 id/链接挂到节点上，之后可在右键菜单里「取回远端结果」
+        const loc = taskLocatorOf({ taskId: err && err.taskId, taskQueryUrl: err && err.taskQueryUrl, error: errMsg });
+        const taskId = loc.taskId;
+        const taskUrl = loc.taskQueryUrl;
+        const retrieveCfg = (n.type === 'image' || n.type === 'video')
+          ? (n.type === 'image' ? resolveImageModelCfg(loadSettings(), nodeImageModelRef(n)) : resolveVideoModelCfg(loadSettings(), nodeVideoModelRef(n)))
+          : null;
+        const isCustomAdapter = !!(retrieveCfg && retrieveCfg.adapterId);
+        const canRetrieve = !!(taskId && taskUrl && isCustomAdapter);
         update((s) => {
           const nd = s.graph.nodes[n.id];
           if (!nd) return;
+          if (isCustomAdapter && taskId && taskUrl) { nd.data.taskId = taskId; nd.data.taskQueryUrl = taskUrl; }
           if (stopped) {
             // 手动打断：回到待命而不是报错；视频任务 id 已持久化，可凭 id 回查结果
             nd.data.status = 'idle';
@@ -13806,11 +13833,97 @@ function queueThumb(assetId) {
             nd.data.stopNote = T('stoppedNote') + (nd.data.taskId ? '；' + T('stoppedTaskKept') : '');
           } else {
             nd.data.status = 'error';
-            nd.data.error = String((err && err.message) || err);
+            nd.data.error = errMsg + (canRetrieve ? '（右键节点 → ' + T('retrieveTask') + '）' : '');
           }
         });
         flushSave(); // 让对话侧的 canvas_node_status 也能读到失败原因
         if (stopped) toast(T('stoppedToast'));
+        return false;
+      } finally {
+        genActive = Math.max(0, genActive - 1);
+        if (genActive === 0) update((s) => { s.running = false; });
+        if (genAbort.ctl === ctl) genAbort.ctl = null;
+        if (genAbort.batchControllers) genAbort.batchControllers.delete(ctl);
+      }
+    }
+    /** 从节点字段或错误文本里找远端任务：id + 查询链接（如 Grsai 的 /v1/api/result?id=…）。 */
+    function taskLocatorOf(data) {
+      const d = data || {};
+      let taskId = String(d.taskId || '').trim();
+      let taskQueryUrl = String(d.taskQueryUrl || '').trim();
+      if (!taskId || !taskQueryUrl) {
+        // 只取 ASCII URL 片段：错误信息里 URL 后面常跟中文括号/说明，不能把整段都吞进去
+        const um = String(d.error || '').match(/https?:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+/);
+        if (um) {
+          try {
+            const qid = new URL(um[0]).searchParams.get('id') || '';
+            taskId = taskId || qid;
+            taskQueryUrl = taskQueryUrl || um[0];
+          } catch { /* 非任务链接 */ }
+        }
+      }
+      return { taskId, taskQueryUrl };
+    }
+    /** 手动取回：本地已停止等待，但远端任务还在跑（或已完成）。凭节点上的 taskId/查询链接
+     *  再查一次并下载结果。目前只有自定义供应商适配器支持 resumeTaskId（如 Grsai）。 */
+    async function resumeTask(n) {
+      if (!n || !n.data) return false;
+      const kind = n.type === 'image' || n.type === 'video' ? n.type : '';
+      if (!kind) return false;
+      const loc = taskLocatorOf(n.data);
+      const taskId = loc.taskId;
+      const taskQueryUrl = loc.taskQueryUrl;
+      if (!taskId || !taskQueryUrl) { toast(T('retrieveTaskMissing')); return false; }
+      const settings = loadSettings();
+      const mcfg = kind === 'image'
+        ? resolveImageModelCfg(settings, nodeImageModelRef(n))
+        : resolveVideoModelCfg(settings, nodeVideoModelRef(n));
+      if (!mcfg || !mcfg.adapterId) { toast(T('retrieveTaskNoConfig')); return false; }
+      const ctl = new AbortController();
+      genAbort.batchAbort = false;
+      genAbort.ctl = ctl;
+      if (genAbort.batchControllers) genAbort.batchControllers.add(ctl);
+      genActive++;
+      update((s) => {
+        const nd = s.graph.nodes[n.id];
+        if (nd) { nd.data.status = 'running'; nd.data.error = null; nd.data.progress = null; nd.data.stopNote = null; }
+        s.running = true;
+      });
+      flushSave();
+      try {
+        const prompt = resolvePrompt(n) || 'resume remote task';
+        const got = await customProviderRun(kind, mcfg, {
+          model: mcfg.adapterModelId,
+          prompt,
+          resumeTaskId: taskId,
+          resumeTaskQueryUrl: taskQueryUrl,
+          ratio: n.data.ratio, size: n.data.size, n: 1,
+        });
+        const blob = got && got[0] && got[0].blob;
+        if (!blob) throw new Error(T('noResult'));
+        const entities = [];
+        const rec = await saveAssetRecord(S.activeId, kind, blob, {
+          name: assetNameFor(n, entities, kind),
+          prompt: stripMentionMarks(prompt),
+          source: 'api',
+          nodeLabel: (n.data && n.data.label) || '',
+          category: kind === 'video' ? 'finalcut' : (categoryFromName(n.data.label) || 'general'),
+        });
+        commitGenResult(n.id, rec.id, false, kind);
+        update((s) => {
+          const nd = s.graph.nodes[n.id];
+          if (nd) { nd.data.taskId = null; nd.data.taskQueryUrl = null; nd.data.error = null; nd.data.stopNote = null; }
+        });
+        flushSave();
+        toast(T('retrieveTaskDone'));
+        return true;
+      } catch (err) {
+        update((s) => {
+          const nd = s.graph.nodes[n.id];
+          if (nd) { nd.data.status = 'error'; nd.data.error = String((err && err.message) || err); }
+        });
+        flushSave();
+        toast(T('retrieveTaskFailed') + '：' + String((err && err.message) || err).slice(0, 120));
         return false;
       } finally {
         genActive = Math.max(0, genActive - 1);
@@ -15468,9 +15581,13 @@ function queueThumb(assetId) {
       const warnings = [];
       if (!mcfg) warnings.push('未配置视频模型：请到画布设置里选择视频模型后再生成');
       if (sbUp && !durationPlan.value) warnings.push('已连接分镜但暂无镜头时长：视频时长回退 5s（先生成分镜镜头后重跑）');
-      if (autoDuration > 15) warnings.push('时长 ' + autoDuration + 's 超过单次生成上限 15s：厂商可能直接拒绝（如中转站 400）——建议按镜头切段或压缩镜头');
-      if (refs.length > 4) warnings.push('参考图 ' + refs.length + ' 张可能超过厂商常见上限（4 张）：超出部分可能被忽略——请核对厂商文档');
-      if (videoNames.length) warnings.push('参考视频 ' + videoNames.length + ' 段：支持情况取决于厂商/模型（Seedance / MiniMax H3 / Wan / Vidu / Runway Kling O3·Hailuo 3 / Veo 3.1 / PixVerse）；Ark/Wan 只接受公网 http(s) 视频 URL，本地视频不会自动上传');
+      const durCap = (mcfg && mcfg.adapterId && mcfg.capabilities && Array.isArray(mcfg.capabilities.durations) && mcfg.capabilities.durations.length) ? Math.max.apply(null, mcfg.capabilities.durations) : 15;
+      if (autoDuration > durCap) warnings.push('时长 ' + autoDuration + 's 超过当前模型上限 ' + durCap + 's：厂商可能直接拒绝——建议按镜头切段或压缩镜头');
+      const refCap = (mcfg && mcfg.adapterId && mcfg.capabilities && Number(mcfg.capabilities.maxRefs) > 0) ? Number(mcfg.capabilities.maxRefs) : 4;
+      if (refs.length > refCap) warnings.push('参考图 ' + refs.length + ' 张超过当前模型上限（' + refCap + ' 张）：超出部分会被画布截断——请核对厂商文档');
+      if (videoNames.length) warnings.push(mcfg && mcfg.adapterId
+        ? '参考视频 ' + videoNames.length + ' 段：经自定义适配器按 videos[].url 发送（本地视频会转成 data URL，接口是否接受未验证）'
+        : '参考视频 ' + videoNames.length + ' 段：支持情况取决于厂商/模型（Seedance / MiniMax H3 / Wan / Vidu / Runway Kling O3·Hailuo 3 / Veo 3.1 / PixVerse）；Ark/Wan 只接受公网 http(s) 视频 URL，本地视频不会自动上传');
       if (useFrame && !hardFrame && refs.length) warnings.push('硬首帧与实体参考图互斥：已降级为参考图锚定');
       if (frameMode === 'off' && frameWired) warnings.push('首帧已接线但 frameMode=off：本请求不带首帧');
       return {
@@ -15896,7 +16013,14 @@ function queueThumb(assetId) {
         const nd = s.graph.nodes[n.id];
         if (!nd) return;
         if (isImage) { nd.data.imageModel = v; delete nd.data.imageApiId; }
-        else if (isVideo) { nd.data.videoModel = v; delete nd.data.videoApiId; }
+        else if (isVideo) {
+          nd.data.videoModel = v; delete nd.data.videoApiId;
+          try {
+            const picked = flattenVideoModels(settings).find((x) => x.ref === v);
+            const allowed = picked && picked.capabilities && Array.isArray(picked.capabilities.resolutions) ? picked.capabilities.resolutions : null;
+            if (allowed && allowed.length && !allowed.includes(String(nd.data.resolution || '720P'))) nd.data.resolution = allowed[0];
+          } catch { /* 能力缺失时不改 */ }
+        }
         else nd.data.model = v;
       });
       const setData = (key, v) => update((s) => { const nd = s.graph.nodes[n.id]; if (nd) nd.data[key] = v; });
@@ -16074,9 +16198,12 @@ function queueThumb(assetId) {
       const isH3 = isVideo && /minimax-?h3|hailuo-?03/i.test(videoModelName);
       const customRes = (customCaps && Array.isArray(customCaps.resolutions) && customCaps.resolutions.length) ? customCaps.resolutions : null;
       const baseRes = customRes || (isH3 ? ['480P', '768P', '1080P', '2K', '4K'] : VIDEO_RESOLUTIONS);
-      const resList = baseRes.includes(String(n.data.resolution))
-        ? baseRes
-        : baseRes.concat([String(n.data.resolution || '720P')]);
+      const curRes = String(n.data.resolution || '720P');
+      const resList = (customRes || baseRes.includes(curRes)) ? baseRes : baseRes.concat([curRes]);
+      if (customRes && baseRes.length && !baseRes.includes(curRes)) {
+        // 旧节点残留了不支持的档位：本次渲染后归到模型支持的第一档
+        setTimeout(() => update((s) => { const nd = s.graph.nodes[n.id]; if (nd && String(nd.data.resolution || '720P') === curRes) nd.data.resolution = baseRes[0]; }), 0);
+      }
       const resOpts = resList.map((x) => ({ value: x, label: x }));
       // 视频时长预设；未连分镜时还能自定义（1–300s，一位小数）。自定义值不在预设里也由
       // PopupSelect 的 customLabel 正常显示；已连分镜时控件禁用，时长改由镜头节拍决定。
@@ -16151,6 +16278,7 @@ function queueThumb(assetId) {
         const p = (settings.videoProviders || []).find((x) => x.id === pid);
         const vendor = p ? detectVideoVendor({ vendor: p.vendor, url: p.url, protocol: p.protocol }) : 'openai';
         const caps = videoRefCapsFor(vendor, p && p.model);
+        if (customCaps && Number(customCaps.maxRefs) > 0) caps.img = Number(customCaps.maxRefs);
         const nRefs = (refItems || []).length;
         const warns = [];
         const label = (VIDEO_VENDORS[vendor] && VIDEO_VENDORS[vendor].label) || vendor;
@@ -16390,7 +16518,7 @@ function queueThumb(assetId) {
             ? h(PopupSelect, { value: n.data.size || '2K', options: sizeOpts, onChange: (v) => setData('size', v), width: 64, title: T('sizeLabel') })
             : null,
           isVideo || isFinalCut
-            ? h(PopupSelect, { value: n.data.resolution || '720P', options: resOpts, onChange: (v) => setData('resolution', v), width: 76, title: T('resolutionLabel') })
+            ? h(PopupSelect, { value: (customRes && !baseRes.includes(String(n.data.resolution || '720P'))) ? baseRes[0] : (n.data.resolution || '720P'), options: resOpts, onChange: (v) => setData('resolution', v), width: 76, title: T('resolutionLabel') })
             : null,
           isImage
             ? h(PopupSelect, { value: String(n.data.imageCount || 1), options: countOpts, onChange: (v) => setData('imageCount', Number(v)), width: 54, title: T('countLabel') })
@@ -16444,13 +16572,20 @@ function queueThumb(assetId) {
     function ComposerAdvanced({ n, isImage, isVideo, running, setData, onMask, onCraft, onVoice }) {
       const advCfg = isImage ? resolveImageModelCfg(loadSettings(), nodeImageModelRef(n)) : isVideo ? resolveVideoModelCfg(loadSettings(), nodeVideoModelRef(n)) : null;
       const advFields = (advCfg && advCfg.adapterId && Array.isArray(advCfg.fields)) ? advCfg.fields : [];
+      const canRetrieve = !!(taskLocatorOf(n.data).taskId && advCfg && advCfg.adapterId && (n.data.error || n.data.stopNote));
       const params = (n.data.providerParams && typeof n.data.providerParams === 'object') ? n.data.providerParams : {};
       const patchParam = (key, value) => setData('providerParams', { ...params, [key]: value });
       const fieldValue = (f) => (params[f.key] !== undefined ? params[f.key] : f.default);
       return h('div', { className: 'dshic-composer-extra', 'data-advanced': '1' },
         n.data.genWarn ? h('div', { className: 'dshic-hint', style: { color: 'var(--dsw-alias-state-warning-primary, #d08700)' } }, '⚠ ' + n.data.genWarn) : null,
         n.data.stopNote ? h('div', { className: 'dshic-hint' }, '⏹ ' + n.data.stopNote) : null,
-        n.data.error ? h('div', { className: 'dshic-err' }, n.data.error) : null,
+        n.data.error ? h('div', { className: 'dshic-err', style: { display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' } },
+          h('span', { style: { flex: '1 1 auto', minWidth: 0 } }, n.data.error),
+          canRetrieve ? h('button', {
+            type: 'button', className: 'dshic-mini', disabled: running,
+            onPointerDown: (e) => e.stopPropagation(),
+            onClick: () => { resumeTask(n); },
+          }, T('retrieveTask')) : null) : null,
         (n.data.chainFrom || n.data.seam)
           ? h('div', { className: 'dshic-hint', style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
               n.data.chainFrom
@@ -18611,6 +18746,11 @@ function queueThumb(assetId) {
         const n = S.graph.nodes[menu.nodeId];
         if (!n) return null;
         const canRun = n.type === 'image' || n.type === 'video' || n.type === 'audio';
+        // 自定义供应商的异步任务：失败/停止后凭节点上保存的 taskId 取回（内置供应商另有各自逻辑）
+        const retrieveCfg = (n.type === 'image' || n.type === 'video')
+          ? (n.type === 'image' ? resolveImageModelCfg(loadSettings(), nodeImageModelRef(n)) : resolveVideoModelCfg(loadSettings(), nodeVideoModelRef(n)))
+          : null;
+        const canRetrieve = !!(n.data && taskLocatorOf(n.data).taskId && retrieveCfg && retrieveCfg.adapterId && (n.data.error || n.data.stopNote));
         // 选区/整组批量入口：右键点在已选节点上 → 对整批选区开放；组节点 → 组内成员。
         const scopeIds = n.type === 'group' ? [n.id] : (S.sel.has(n.id) && S.sel.size >= 2 ? [...S.sel] : [n.id]);
         const batchTargets = collectBatchTargets(scopeIds);
@@ -18622,6 +18762,7 @@ function queueThumb(assetId) {
         const items = [
           { label: T('copyNode'), icon: 'plus', fn: () => { update((s) => { s.sel = new Set([n.id]); }); duplicateSelection(); } },
           ...(canRun ? [{ label: T('runNode'), icon: 'play', fn: () => { runGenNode(n); } }] : []),
+          ...(canRetrieve ? [{ label: T('retrieveTask'), icon: 'download', fn: () => { resumeTask(n); } }] : []),
           ...(batchTargets.length && (n.type === 'group' || (S.sel.has(n.id) && S.sel.size >= 2))
             ? [{
                 label: T(n.type === 'group' ? 'batchGroupRun' : 'batchMenu').replace('{n}', String(batchTargets.length)),

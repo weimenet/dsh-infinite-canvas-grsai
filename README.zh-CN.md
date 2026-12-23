@@ -2,6 +2,8 @@
 
 **DeepSeek Harness 内的节点式短剧工作室。** 从一句话创意出发，在无限画布上完成剧本、分镜、角色资产、画面生成、视频生成，直到带转场、字幕、配音的成片。
 
+> **自用修改版（非官方）**：本仓库是 [NINKCH/dsh-infinite_canvas](https://github.com/NINKCH/dsh-infinite_canvas) 的个人 fork，通过自定义图片/视频供应商适配器适配了 [Grsai](https://grsai.dakka.com.cn) 中转站的 API，另含若干本地补丁（等待上限、远端任务取回、按适配器能力预检等）。与原作者无关。改动清单与安装说明见 [docs/grsai-fork.md](./docs/grsai-fork.md)。
+
 [English](./README.md) | 简体中文 · **操作手册：[中文版](./docs/guide.zh-CN.md)** · [English guide](./docs/guide.en.md)
 
 <!-- 徽标位：发布后在顶部添加 CI / npm / license 徽标 -->
